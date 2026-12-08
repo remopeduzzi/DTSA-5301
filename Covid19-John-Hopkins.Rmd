@@ -1,0 +1,441 @@
+---
+title: "Final Project 2: Reproducible Report on COVID19 Data"
+output: html_document
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# STEP 1: Load packages and import data 
+
+```{r step1}
+packages <- c("tidyverse", "lubridate")
+
+to_install <- setdiff(
+  packages,
+  rownames(installed.packages())
+)
+
+if (length(to_install) > 0) {
+  install.packages(to_install)
+}
+
+library(tidyverse)
+library(lubridate)
+
+# Original analysis ends on March 1, 2021
+analysis_end <- as.Date("2021-03-01")
+
+base_url <- paste0(
+  "https://raw.githubusercontent.com/",
+  "CSSEGISandData/COVID-19/master/",
+  "csse_covid_19_data/"
+)
+
+series_url <- paste0(
+  base_url,
+  "csse_covid_19_time_series/"
+)
+
+urls <- c(
+  paste0(series_url, "time_series_covid19_confirmed_global.csv"),
+  paste0(series_url, "time_series_covid19_deaths_global.csv"),
+  paste0(series_url, "time_series_covid19_confirmed_US.csv"),
+  paste0(series_url, "time_series_covid19_deaths_US.csv")
+)
+
+global_cases <- read_csv(urls[1])
+global_deaths <- read_csv(urls[2])
+US_cases <- read_csv(urls[3])
+US_deaths <- read_csv(urls[4])
+
+```
+# STEP 2: Restructure global cases and deaths
+
+```{r step2}
+global_cases <- global_cases %>%
+  pivot_longer(
+    cols = -c(`Province/State`, `Country/Region`, Lat, Long),
+    names_to = "date",
+    values_to = "cases"
+  ) %>%
+  select(-c(Lat, Long))
+
+global_deaths <- global_deaths %>%
+  pivot_longer(
+    cols = -c(`Province/State`, `Country/Region`, Lat, Long),
+    names_to = "date",
+    values_to = "deaths"
+  ) %>%
+  select(-c(Lat, Long))
+
+```
+# STEP 3: Join global cases and deaths
+
+```{r step3}
+global <- global_cases %>%
+  full_join(
+    global_deaths,
+    by = c("Province/State", "Country/Region", "date")
+  ) %>%
+  rename(
+    Country_Region = `Country/Region`,
+    Province_State = `Province/State`
+  ) %>%
+  mutate(date = mdy(date)) %>%
+  filter(date <= analysis_end)
+
+global
+
+summary(global)
+
+# Keep rows with positive cases
+
+global <- global %>%
+  filter(cases > 0)
+```
+
+# STEP 4: Restructure US cases
+
+```{r step4}
+US_cases <- US_cases %>%
+  pivot_longer(
+    cols = -(UID:Combined_Key),
+    names_to = "date",
+    values_to = "cases"
+  ) %>%
+  select(Admin2:cases) %>%
+  mutate(date = mdy(date)) %>%
+  select(-c(Lat, Long_)) %>%
+  filter(date <= analysis_end)
+
+US_cases
+```
+
+# STEP 5: Restructure US deaths
+```{r step5}
+US_deaths <- US_deaths %>%
+  pivot_longer(
+    cols = -(UID:Population),
+    names_to = "date",
+    values_to = "deaths"
+  ) %>%
+  select(Admin2:deaths) %>%
+  mutate(date = mdy(date)) %>%
+  select(-c(Lat, Long_)) %>%
+  filter(date <= analysis_end)
+
+US_deaths
+```
+
+# STEP 6: Join US cases and deaths
+```{r step6}
+US <- US_cases %>%
+  full_join(
+    US_deaths,
+    by = c(
+      "Admin2",
+      "Province_State",
+      "Country_Region",
+      "Combined_Key",
+      "date"
+    )
+  )
+
+US
+```
+
+# STEP 7: Load population lookup table
+
+```{r step7}
+uid_lookup_url <- paste0(
+  base_url,
+  "UID_ISO_FIPS_LookUp_Table.csv"
+)
+
+uid <- read_csv(uid_lookup_url) %>%
+  select(
+    Province_State,
+    Country_Region,
+    Population
+  )
+
+# Prepare one population value per global location
+# to avoid many-to-many joins.
+
+uid_locations <- uid %>%
+  group_by(Province_State, Country_Region) %>%
+  summarise(
+    Population = if (all(is.na(Population))) {
+      NA_real_
+    } else {
+      max(Population, na.rm = TRUE)
+    },
+    .groups = "drop"
+  )
+
+global <- global %>%
+  left_join(
+    uid_locations,
+    by = c("Province_State", "Country_Region")
+  )
+
+global
+```
+
+# STEP 8: Aggregate US data by state
+
+```{r step8}
+US_by_state <- US %>%
+  group_by(Province_State, Country_Region, date) %>%
+  summarise(
+    cases = sum(cases, na.rm = TRUE),
+    deaths = sum(deaths, na.rm = TRUE),
+    Population = sum(Population, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    deaths_per_mil = if_else(
+      Population > 0,
+      deaths * 1000000 / Population,
+      NA_real_
+    )
+  ) %>%
+  select(
+    Province_State,
+    Country_Region,
+    date,
+    cases,
+    deaths,
+    deaths_per_mil,
+    Population
+  )
+
+US_by_state
+
+```
+# STEP 9: Calculate US totals
+
+```{r step9}
+US_totals <- US_by_state %>%
+  group_by(Country_Region, date) %>%
+  summarise(
+    cases = sum(cases, na.rm = TRUE),
+    deaths = sum(deaths, na.rm = TRUE),
+    Population = sum(Population, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    deaths_per_mil = 1000000 * deaths / Population
+  )
+
+US_totals
+
+tail(US_totals)
+
+max(US_totals$date)
+max(US_totals$deaths)
+```
+
+# STEP 10: Plot cumulative cases and deaths
+
+```{r step10}
+US_totals %>%
+  filter(cases > 0, deaths > 0) %>%
+  ggplot(aes(x = date, y = cases)) +
+  geom_line(aes(color = "cases")) +
+  geom_point(aes(color = "cases")) +
+  geom_line(aes(y = deaths, color = "deaths")) +
+  geom_point(aes(y = deaths, color = "deaths")) +
+  scale_y_log10() +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 90)
+  ) +
+  labs(
+    title = "COVID19 in US",
+    y = NULL,
+    x = NULL,
+    color = NULL
+  )
+```
+
+# STEP 11: Calculate new daily cases and deaths
+
+```{r step11}
+US_by_state <- US_by_state %>%
+  arrange(Province_State, date) %>%
+  group_by(Province_State) %>%
+  mutate(
+    new_cases = cases - lag(cases),
+    new_deaths = deaths - lag(deaths)
+  ) %>%
+  ungroup()
+
+US_totals <- US_totals %>%
+  arrange(date) %>%
+  mutate(
+    new_cases = cases - lag(cases),
+    new_deaths = deaths - lag(deaths)
+  )
+
+tail(US_totals)
+```
+
+# STEP 12: Plot new cases and new deaths
+
+```{r step12}
+US_totals %>%
+  filter(new_cases > 0, new_deaths > 0) %>%
+  ggplot(aes(x = date, y = new_cases)) +
+  geom_line(aes(color = "new_cases")) +
+  geom_point(aes(color = "new_cases")) +
+  geom_line(
+    aes(y = new_deaths, color = "new_deaths")
+  ) +
+  geom_point(
+    aes(y = new_deaths, color = "new_deaths")
+  ) +
+  scale_y_log10() +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 90)
+  ) +
+  labs(
+    title = "COVID19 in US",
+    y = NULL,
+    x = NULL,
+    color = NULL
+  )
+```
+
+# STEP 13: Summarise totals by state
+
+```{r step13}
+US_state_totals <- US_by_state %>%
+  group_by(Province_State) %>%
+  summarise(
+    deaths = max(deaths, na.rm = TRUE),
+    cases = max(cases, na.rm = TRUE),
+    population = max(Population, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    cases_per_thou = 1000 * cases / population,
+    deaths_per_thou = 1000 * deaths / population
+  ) %>%
+  filter(cases > 0, population > 0)
+
+US_state_totals
+```
+
+# STEP 14: Ten states with lowest death rates
+
+```{r step14}
+US_state_totals %>%
+  slice_min(deaths_per_thou, n = 10) %>%
+  select(
+    deaths_per_thou,
+    cases_per_thou,
+    everything()
+  )
+```
+
+# STEP 15: Ten states with highest death rates
+
+```{r step15}
+US_state_totals %>%
+  slice_max(deaths_per_thou, n = 10) %>%
+  select(
+    deaths_per_thou,
+    cases_per_thou,
+    everything()
+  )
+```
+
+# STEP 16: Linear regression 
+```{r step16}
+mod <- lm(
+  deaths_per_thou ~ cases_per_thou,
+  data = US_state_totals
+)
+
+summary(mod)
+```
+
+# STEP 17: Create a prediction grid
+```{r step17}
+x_grid <- seq(1, 151)
+
+new_df <- tibble(
+  cases_per_thou = x_grid
+)
+
+new_df <- new_df %>%
+  mutate(pred = predict(mod, newdata = new_df))
+
+new_df
+```
+
+# STEP 18: Predict deaths for actual states
+```{r step18}
+US_state_totals <- US_state_totals %>%
+  mutate(pred = predict(mod))
+
+US_state_totals
+```
+
+# STEP 19: Plot regression results
+```{r step19}
+US_state_totals %>%
+  ggplot(
+    aes(
+      x = cases_per_thou,
+      y = deaths_per_thou
+    )
+  ) +
+  geom_point(color = "blue") +
+  geom_point(
+    data = new_df,
+    aes(x = cases_per_thou, y = pred),
+    color = "red"
+  ) +
+  labs(
+    title = "US COVID-19 Cases vs Deaths",
+    x = "Cases per 1,000 population",
+    y = "Deaths per 1,000 population"
+  )
+```
+
+# STEP 20: Unique anlysis to my project
+```{r step20}
+mod_weighted <- lm(
+  deaths_per_thou ~ cases_per_thou,
+  data = US_state_totals,
+  weights = population
+)
+
+summary(mod_weighted)
+```
+
+# STEP 21: Unique visulization to my project
+```{r step21}
+US_state_totals %>%
+  mutate(pred = predict(mod_weighted, newdata = US_state_totals)) %>%
+  ggplot(aes(x = cases_per_thou, y = deaths_per_thou)) +
+  geom_point(color = "blue") +
+  geom_line(aes(y = pred), color = "red", linewidth = 1) +
+  labs(
+    title = "Weighted Linear Regression",
+    x = "Cases per 1,000 population",
+    y = "Deaths per 1,000 population"
+  )
+```
+
+# Potential Biases and Limitations
+
+The COVID-19 dataset from John Hopkins used in this project has different sources of bias. One important issue is that the number of reported cases does not represent the  number of infections. Testing availability and reporting practices were not congruent among  US states. This can make the comparison of cases and deaths between states diffucult.
+
+Demographics are another source of bias. States with an older population pontentially would have had higher death rates even if the infection rates are identical. The linear regression model, does not consider those differences.
